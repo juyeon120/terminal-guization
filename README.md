@@ -76,7 +76,7 @@ Python 3.10 이상이 있으면 Windows 와 WSL 에서 명령으로도 쓸 수 �
 
 ## 개발
 
-`jari.py` 에 모든 로직이, `jari_gui.py` 에 화면이 있다. 쓰는 기술, 구조, 동작 순서는 [기술과 아키텍처](docs/architecture.md)에 있다. 테스트는 `python -m unittest`, `.exe` 만들기는 `build.ps1` (Python 3.14 필요).
+`jari.py` 에 모든 로직이, `jari_gui.py` 에 화면이 있다. 쓰는 기술, 구조, 동작 순서는 [기술과 아키텍처](docs/README.md)에 있다. 테스트는 `python -m unittest`, `.exe` 만들기는 `build.ps1` (Python 3.14 필요).
 
 ## 라이선스
 
