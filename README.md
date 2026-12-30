@@ -71,3 +71,7 @@ Python 3.10 이상이 있으면 Windows 와 WSL 에서 명령으로도 쓸 수 �
 ## 개발
 
 `jari.py` 에 모든 로직이, `jari_gui.py` 에 화면이 있다. 외부 패키지는 쓰지 않는다. 테스트는 `python -m unittest`, `.exe` 만들기는 `build.ps1` (Python 3.14 필요).
+
+## 라이선스
+
+[MIT](LICENSE)
