@@ -15,6 +15,7 @@ import sys
 import time
 import unicodedata
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
@@ -79,12 +80,12 @@ def human(n):
 
 
 def is_link(p):
-    """심볼릭 링크와 Windows 정션."""
+    """심볼릭 링크와 Windows 정션. WSL 안의 심볼릭 링크는 Windows 에서 0xA000001D 로 보인다."""
     try:
         st = os.lstat(p)
     except OSError:
         return False
-    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_reparse_tag", 0) == 0xA0000003)
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_reparse_tag", 0) in (0xA0000003, 0xA000001D))
 
 
 def sha(path):
@@ -127,17 +128,99 @@ def find_tool(name):
     return None
 
 
+# ---------- WSL ----------
+
+WSL_PATH = re.compile(r"[\\/]{2}(?:wsl\.localhost|wsl\$)[\\/]([^\\/]+)(.*)", re.I | re.S)
+
+
+def wsl_split(path):
+    """\\\\wsl.localhost\\Ubuntu\\home\\me → ("Ubuntu", "/home/me"). WSL 경로가 아니면 None."""
+    m = WSL_PATH.fullmatch(str(path))
+    return (m[1], m[2].replace("\\", "/").rstrip("/") or "/") if m else None
+
+
+def shown(path):
+    """사람에게 보여주고 복사할 경로. WSL 안의 폴더는 리눅스 경로로."""
+    w = wsl_split(path)
+    return w[1] if w else str(path)
+
+
+def wsl_exe():
+    return os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "wsl.exe")
+
+
+def wsl_run(*args, timeout=60):
+    """wsl.exe 의 출력. 실패하면 빈 문자열. wsl 자체의 말은 UTF-16, 리눅스 명령의 말은 UTF-8 로 나온다."""
+    try:
+        out = subprocess.run([wsl_exe(), *args], stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout,
+                             creationflags=NO_WINDOW).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return out.decode("utf-16-le" if b"\0" in out else "utf-8", errors="replace").strip()
+
+
+class Distro:
+    """WSL 배포판 하나. home 과 root 는 Windows 에서 보는 경로이고, 꺼져 있으면 None."""
+
+    def __init__(self, name, home=None, root=None):
+        self.name, self.home, self.root = name, home, root
+
+    def local(self, linux):
+        """리눅스 경로를 Windows 에서 여는 경로로. /mnt/c 아래는 원래 드라이브 경로로 바꾼다."""
+        if m := re.fullmatch(r"/mnt/([a-z])(/.*)?", linux):
+            return Path(m[1].upper() + ":" + (m[2] or "/").replace("/", "\\"))
+        return Path(rf"\\wsl.localhost\{self.name}" + linux.replace("/", "\\"))
+
+
+def wsl_names():
+    """설치된 배포판 이름. 레지스트리만 읽으므로 WSL 을 켜지 않는다."""
+    if os.name != "nt":
+        return []
+    import winreg
+    names = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Lxss") as key:
+            for i in range(winreg.QueryInfoKey(key)[0]):
+                try:
+                    with winreg.OpenKey(key, winreg.EnumKey(key, i)) as sub:
+                        names.append(winreg.QueryValueEx(sub, "DistributionName")[0])
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return [n for n in names if not n.lower().startswith(("docker-desktop", "rancher-desktop", "podman-"))]
+
+
+def find_distros(wake=()):
+    """WSL 배포판들. 꺼진 것은 wake 에 있을 때만 켠다. 보기만 하려다 WSL 이 메모리를 차지하지 않게."""
+    names = wsl_names()
+    if not names:
+        return []
+    running, chosen, out = wsl_run("-l", "-q", "--running").split(), load_config().get("wsl"), []
+    for n in names:
+        d = Distro(n)
+        if n in running or n in wake:
+            home = wsl_run("-d", n, "--exec", "sh", "-c", 'echo "$HOME"')
+            if home.startswith("/"):
+                saved = chosen.get(n) if isinstance(chosen, dict) else None
+                d.home = d.local(home)
+                d.root = Path(saved) if isinstance(saved, str) and (wsl_split(saved) or ("",))[0] == n else d.home / "workspace"
+        out.append(d)
+    return out
+
+
 # ---------- 작업 폴더(unit) ----------
 
 class Unit:
-    def __init__(self, path, rel, role, readonly=False):
+    def __init__(self, path, rel, role, readonly=False, walk=True):
         self.path, self.rel, self.role, self.readonly = path, rel, role, readonly
         self.files = []        # (폴더 기준 경로, 크기, 수정 시각)
         self.dirs = []         # 폴더 기준 경로
         self.git = []          # .git 이 있는 폴더
         self.links = 0
         self.errors = 0
-        self._walk("")
+        if walk:
+            self._walk("")
 
     def _walk(self, rel):
         try:
@@ -194,9 +277,11 @@ def is_synced(d):
 
 
 class Workspace:
-    def __init__(self, root, home=None):
-        self.root = root
-        self.home = home or Path.home()
+    def __init__(self, root, home=None, distro=None):
+        """distro 를 주면 그 WSL 안의 작업 폴더다. 보기 전용."""
+        self.root, self.distro = root, distro
+        self.wsl = distro.name if distro else (wsl_split(root) or (None,))[0]
+        self.home = home or distro and distro.home or Path.home()
         self.units, self.loose = [], []     # loose: 역할 폴더 바로 아래 떠 있는 파일
         self.roles = [r for r in ROLES if (root / r).is_dir()]
         self.map_file = root / "CLAUDE.md"
@@ -209,6 +294,14 @@ class Workspace:
             return str(p)
 
     def scan(self):
+        if self.wsl:     # Windows 에서 옮기면 리눅스 권한과 대화 기록이 어긋나므로 보기만 한다
+            found = []
+            self._scan_container(self.root, 0, found)
+            self.units = self._list_in_wsl(found)
+            if self.units is None:
+                self.units = [Unit(d, self.rel(d), "wsl", readonly=True) for d in found]
+            self.strays = []
+            return self
         for d in listdir(self.root):
             if d.name == STATE or is_link(d):
                 continue
@@ -223,6 +316,35 @@ class Workspace:
                 self._add(d, None)
         self._scan_home()
         return self
+
+    def _list_in_wsl(self, folders):
+        """WSL 안의 find 로 한 번에 읽는다. Windows 에서 파일을 하나씩 물어보면 열 배 넘게 걸린다. 실패하면 None."""
+        if not (w := wsl_split(self.root)):
+            return None
+        skip = [a for n in sorted(SKIP - {".git"}) for a in ("-o", "-name", n)][1:]
+        text = wsl_run("-d", w[0], "--exec", "find", w[1], "-mindepth", "1", "(", "-name", ".git", "-printf", r"g\t0\t0\t%P\n", "-prune", ")",
+                       "-o", "(", "-type", "d", "(", *skip, ")", "-prune", ")", "-o", "-printf", r"%y\t%s\t%T@\t%P\n")
+        if not text and folders:
+            return None
+        units = {self.rel(d): Unit(d, self.rel(d), "wsl", readonly=True, walk=False) for d in folders}
+        for line in text.splitlines():
+            kind, *rest = line.split("\t", 3)
+            if len(rest) < 3:
+                continue
+            parts = rest[2].split("/")
+            n = next((i for i in range(1, len(parts)) if "/".join(parts[:i]) in units), None)
+            if n is None:
+                continue
+            u, r = units["/".join(parts[:n])], "/".join(parts[n:])
+            if kind == "g":
+                u.git.append(r.rpartition("/")[0])
+            elif kind == "d":
+                u.dirs.append(r)
+            elif kind == "l":
+                u.links += 1
+            else:
+                u.files.append((r, int(rest[0]), float(rest[1])))
+        return list(units.values())
 
     def _add(self, d, role, readonly=False):
         self.units.append(Unit(d, self.rel(d), role, readonly))
@@ -244,8 +366,8 @@ class Workspace:
             else:
                 self._add(c, role)
 
-    def _scan_container(self, d, depth):
-        """동기화 폴더: 구조를 모르니 파일이 나올 때까지 내려간다. 보기 전용."""
+    def _scan_container(self, d, depth, found=None):
+        """동기화 폴더와 WSL: 구조를 모르니 파일이 나올 때까지 내려간다. 보기 전용. found 를 주면 읽지 않고 거기에 모으기만 한다."""
         for c in listdir(d):
             if not c.is_dir() or c.name.startswith(".") or c.name in SKIP or is_link(c):
                 continue
@@ -253,7 +375,9 @@ class Workspace:
             own = [k.name.lower() for k in kids if k.is_file() and not k.name.startswith(".")]
             project = (c / ".git").exists() or any(n in ("readme.md", "claude.md") or not n.endswith(".md") for n in own)
             if (c.name in ROLES or not project) and depth < 4 and any(k.is_dir() for k in kids):
-                self._scan_container(c, depth + 1)
+                self._scan_container(c, depth + 1, found)
+            elif found is not None:
+                found.append(c)
             else:
                 self._add(c, "synced", readonly=True)
 
@@ -293,6 +417,20 @@ class Workspace:
                 if m := re.match(r"#+[^`]*`([^`]+)`\s*[—:-]+\s*(.+)", line):
                     key = m[1].replace("\\", "/").strip("/")
                     notes.setdefault(f"{base}/{key}".strip("/.") if base != "." else key, m[2].strip())
+        # 작업 폴더 바로 위의 WORKSPACE.md: ### `workspace/app/` — 설명, 그리고 그 아래 표의 | `하위/` | 설명 |
+        try:
+            lines = (self.root.parent / "WORKSPACE.md").read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            lines = []
+        prefix, here = self.root.name + "/", None
+        for line in lines:
+            if line.startswith("#"):
+                m = re.match(r"#+\s*`([^`]+)`\s*(?:[—:-]+\s*(.+))?", line)
+                here = m[1].strip("/").removeprefix(prefix) if m and m[1].startswith(prefix) else None
+                if here and m[2]:
+                    notes.setdefault(here, m[2].strip())
+            elif here and (m := re.match(r"\|\s*`([^`]+)/`[^|]*\|\s*([^|]+)\|", line)):
+                notes.setdefault(f"{here}/{m[1]}", m[2].strip())
         return notes
 
     def describe(self, u):
@@ -313,8 +451,9 @@ class Workspace:
 # ---------- Claude Code 대화 기록 ----------
 
 class Session:
-    def __init__(self, sid, cwd, title, prompts, ts):
-        self.id, self.cwd, self.title, self.prompts, self.ts = sid, cwd, title, prompts, ts
+    def __init__(self, sid, cwd, title, prompts, ts, distro=None):
+        """distro 는 대화 기록이 있는 WSL 배포판 이름. 이어 하려면 그 안에서 열어야 한다."""
+        self.id, self.cwd, self.title, self.prompts, self.ts, self.distro = sid, cwd, title, prompts, ts, distro
 
 
 def claude_homes(ws):
@@ -337,38 +476,68 @@ def first_cwd(jsonl):
     return None
 
 
-def load_sessions(ws):
-    out = []
-    for home in claude_homes(ws):
-        for f in home.glob("*/*.jsonl"):
-            cwd, title, prompts = None, "", []
-            try:
-                ts = f.stat().st_mtime
-                with open(f, encoding="utf-8", errors="replace") as fh:
-                    for line in fh:
-                        is_title = line.startswith('{"type":"ai-title"') or line.startswith('{"type":"custom-title"')
-                        is_user = '"type":"user"' in line and '"tool_use_id"' not in line
-                        if not (is_title or is_user or (cwd is None and '"cwd":' in line)):
-                            continue
-                        try:
-                            o = json.loads(line)
-                        except ValueError:
-                            continue
-                        cwd = cwd or o.get("cwd")
-                        if is_title:
-                            title = o.get("customTitle") or o.get("aiTitle") or title
-                        elif o.get("type") == "user" and not o.get("isMeta"):
-                            c = (o.get("message") or {}).get("content")
-                            if isinstance(c, list):
-                                c = " ".join(b.get("text", "") for b in c if isinstance(b, dict))
-                            c = re.sub(r"<([a-z-]+)[^>]*>.*?</\1>", " ", c or "", flags=re.S).strip()
-                            if c:
-                                prompts.append(c[:2000])
-            except OSError:
+def read_session(f):
+    """대화 파일 하나에서 (폴더, 제목, 내가 한 말들)."""
+    cwd, title, prompts = None, "", []
+    with open(f, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            is_title = line.startswith('{"type":"ai-title"') or line.startswith('{"type":"custom-title"')
+            is_user = '"type":"user"' in line and '"tool_use_id"' not in line
+            if not (is_title or is_user or (cwd is None and '"cwd":' in line)):
                 continue
-            if cwd and (title or prompts):
-                out.append(Session(f.stem, Path(cwd), title or prompts[0][:60], prompts, ts))
-    return sorted(out, key=lambda s: -s.ts)
+            try:
+                o = json.loads(line)
+            except ValueError:
+                continue
+            cwd = cwd or o.get("cwd")
+            if is_title:
+                title = o.get("customTitle") or o.get("aiTitle") or title
+            elif o.get("type") == "user" and not o.get("isMeta"):
+                c = (o.get("message") or {}).get("content")
+                if isinstance(c, list):
+                    c = " ".join(b.get("text", "") for b in c if isinstance(b, dict))
+                c = re.sub(r"<([a-z-]+)[^>]*>.*?</\1>", " ", c or "", flags=re.S).strip()
+                if c:
+                    prompts.append(c[:2000])
+    return cwd, title, prompts
+
+
+SESSION_CACHE = {}      # 파일 경로 -> ((크기, 수정 시각), 읽은 것). 새로 고칠 때 바뀐 대화만 다시 읽는다
+
+
+def load_sessions(ws):
+    def load(f):
+        try:
+            st = f.stat()
+            stamp = st.st_size, st.st_mtime_ns
+            if SESSION_CACHE.get(f, (None,))[0] != stamp:
+                SESSION_CACHE[f] = stamp, read_session(f)
+        except OSError:
+            return None
+        cwd, title, prompts = SESSION_CACHE[f][1]
+        if not cwd or not (title or prompts):
+            return None
+        return Session(f.stem, ws.distro.local(cwd) if ws.distro else Path(cwd), title or prompts[0][:60], prompts,
+                       st.st_mtime, ws.distro and ws.distro.name)
+    files = [f for home in claude_homes(ws) for f in home.glob("*/*.jsonl")]
+    with ThreadPoolExecutor(8) as pool:         # WSL 의 파일은 여는 데 오래 걸려 여러 개를 같이 읽는다
+        return sorted(filter(None, pool.map(load, files)), key=lambda s: -s.ts)
+
+
+def load_wsl(ws, wake=()):
+    """WSL 배포판마다 (Distro, Workspace 또는 None, 대화들). 꺼져 있거나 작업 폴더가 없으면 Workspace 가 None."""
+    out = []
+    for d in find_distros(wake):
+        area, talks = None, []
+        if d.home:
+            area = Workspace(d.root, distro=d)
+            with ThreadPoolExecutor(1) as pool:         # 대화와 폴더를 같이 읽는다
+                reading = pool.submit(load_sessions, area)
+                # 지금 작업 폴더가 이미 이 안이면 같은 폴더를 두 번 보여주지 않는다
+                area = area.scan() if d.root.is_dir() and not inside(ws.root, d.root) and not inside(d.root, ws.root) else None
+                talks = reading.result()
+        out.append((d, area, talks))
+    return out
 
 
 def history_dirs(ws, folder):
@@ -912,12 +1081,20 @@ def undo_step(ws, step):
 
 # ---------- 명령 ----------
 
+LINUX_SYSTEM = ["/etc", "/usr", "/bin", "/sbin", "/lib", "/var", "/boot", "/dev", "/proc", "/sys", "/opt"]
+
+
 def unsafe_root(p):
     """작업 폴더로 쓰면 안 되는 이유. 괜찮으면 빈 문자열."""
+    if w := wsl_split(p):
+        top = w[1].strip("/").split("/")
+        if top[0] in ("", "root") and len(top) == 1 or top[0] == "home" and len(top) < 3:
+            return "WSL 전체나 사용자 폴더 전체는 작업 폴더로 쓸 수 없습니다. 그 안의 폴더를 골라 주세요."
+        return "시스템 폴더는 작업 폴더로 쓸 수 없습니다." if "/" + top[0] in LINUX_SYSTEM else ""
     if p == Path(p.anchor) or inside(Path.home().resolve(), p):
         return "드라이브나 사용자 폴더 전체는 작업 폴더로 쓸 수 없습니다. 그 안의 폴더를 골라 주세요."
     system = ([os.environ.get(k) for k in ("SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "APPDATA", "LOCALAPPDATA")]
-              if os.name == "nt" else ["/etc", "/usr", "/bin", "/sbin", "/lib", "/var", "/boot", "/dev", "/proc", "/sys", "/opt"])
+              if os.name == "nt" else LINUX_SYSTEM)
     if any(inside(p, Path(s).resolve()) for s in system if s):
         return "시스템 폴더는 작업 폴더로 쓸 수 없습니다."
     return ""
@@ -928,10 +1105,27 @@ def config_file():
     return (Path(base) if base else Path.home() / ".config") / "jari" / "config.json"
 
 
-def save_root(root):
+def load_config():
+    try:
+        c = json.loads(config_file().read_text(encoding="utf-8"))
+        return c if isinstance(c, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_config(**new):
     f = config_file()
     f.parent.mkdir(parents=True, exist_ok=True)
-    f.write_text(json.dumps({"root": str(root)}, ensure_ascii=False), encoding="utf-8")
+    f.write_text(json.dumps({**load_config(), **new}, ensure_ascii=False), encoding="utf-8")
+
+
+def save_root(root):
+    save_config(root=str(root))
+
+
+def save_wsl_root(name, root):
+    old = load_config().get("wsl")
+    save_config(wsl={**(old if isinstance(old, dict) else {}), name: str(root)})
 
 
 def find_root(arg):
@@ -939,10 +1133,10 @@ def find_root(arg):
     if arg:
         return Path(arg).expanduser().resolve()
     try:
-        saved = Path(json.loads(config_file().read_text(encoding="utf-8"))["root"])
+        saved = Path(load_config()["root"])
         if saved.is_dir() and not unsafe_root(saved):
             return saved
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, KeyError, TypeError):
         pass
     for p in Path(__file__).resolve().parents:
         if sum((p / r).is_dir() for r in ROLES) >= 2 and not unsafe_root(p):
@@ -959,11 +1153,11 @@ def map_groups(ws, sessions):
     groups = defaultdict(list)
     for u in ws.units:
         g = ("작업 폴더 밖" if u in ws.strays else "최상위 (자리 없음)" if u.role is None else
-             "동기화 폴더" if u.role == "synced" else u.role)
+             "동기화 폴더" if u.role == "synced" else f"WSL · {ws.wsl}" if u.role == "wsl" else u.role)
         s = p.last_session(u)
         about = ws.describe(u) or (f"마지막 대화: {s.title}" if s else "")
         groups[g].append((max(u.mtime, s.ts if s else 0), u, about))
-    return [(g, sorted(groups[g], key=lambda r: -r[0])) for g in GROUP_ORDER if groups[g]]
+    return [(g, sorted(groups[g], key=lambda r: -r[0])) for g in [*GROUP_ORDER, *(g for g in groups if g not in GROUP_ORDER)] if groups[g]]
 
 
 def search(ws, sessions, words):
@@ -987,24 +1181,31 @@ def search(ws, sessions, words):
 def cmd_map(ws, args):
     cols = shutil.get_terminal_size((110, 30)).columns
     print(color(1, str(ws.root)))
-    for g, rows in map_groups(ws, load_sessions(ws)):
+    wsl = load_wsl(ws)
+    talks = sorted([*load_sessions(ws), *(s for _, _, t in wsl for s in t)], key=lambda s: -s.ts)
+    for g, rows in [r for w in (ws, *(a for _, a, _ in wsl if a)) for r in map_groups(w, talks)]:
         print("\n" + color("1;36", f"{g}  ({len(rows)})"))
         for used, u, about in rows:
             name = u.rel.split("/", 1)[1] if g in ROLES or g == "동기화 폴더" else u.rel
             print("  " + color(33, fit(name, 34)) + " " + fit(ago(used), 9) + " " + fit(about, max(20, cols - 49)).rstrip())
+    for d, _, _ in wsl:
+        if not d.home:
+            print("\n" + color("1;36", f"WSL · {d.name}") + f"  꺼져 있어 읽지 않음. 켜기: wsl -d {d.name}")
     print("\n찾기: jari find <단어>    정리할 것 보기: jari plan    창으로 보기: jari gui")
 
 
 def cmd_find(ws, args):
-    hits, talks = search(ws, load_sessions(ws), args.words)
+    wsl = load_wsl(ws)
+    hits, talks = search(ws, sorted([*load_sessions(ws), *(s for _, _, t in wsl for s in t)], key=lambda s: -s.ts), args.words)
+    hits = [(u, names, w.describe(u)) for w, found in [(ws, hits), *((a, search(a, [], args.words)[0]) for _, a, _ in wsl if a)]
+            for u, names in found[:10]]
     if not hits and not talks:
         print("찾지 못했습니다. 더 짧은 단어로 찾아 보세요.")
         return
     if hits:
         print(color("1;36", "폴더"))
-        for u, names in hits[:10]:
-            about = ws.describe(u)
-            print("  " + color(33, str(u.path)) + (f"\n      {fit(about, 90).rstrip()}" if about else ""))
+        for u, names, about in hits:
+            print("  " + color(33, shown(u.path)) + (f"  (WSL · {wsl_split(u.path)[0]})" if wsl_split(u.path) else "") + (f"\n      {fit(about, 90).rstrip()}" if about else ""))
             for n in names[:3]:
                 print("      파일  " + n)
     if talks:
@@ -1014,9 +1215,10 @@ def cmd_find(ws, args):
             if said:
                 print("      나: " + fit(said, 90).rstrip())
             gone = "" if s.cwd.exists() else "  (지금은 없는 폴더)"
-            print(f"      {s.cwd}{gone}")
+            print(f"      {shown(s.cwd)}{f'  (WSL · {s.distro})' if s.distro else ''}{gone}")
             if not gone:
-                print(f'      이어 하기: cd "{s.cwd}"; claude --resume {s.id}')
+                print("      이어 하기: " + (f'wsl -d {s.distro} --cd "{shown(s.cwd)}" -- bash -lic "claude --resume {s.id}"' if s.distro else
+                                          f'cd "{s.cwd}"; claude --resume {s.id}'))
 
 
 def cmd_gui(ws, args):

@@ -9,6 +9,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import jari
 import jari_gui
@@ -245,6 +246,105 @@ class JariTest(unittest.TestCase):
         self.assertEqual(self.titles(p), {"옮기기: memo → chat/memo": "ask"})
         jari.merge_ai(p, {"moves": [{"src": "memo", "dst": "dev/app/docs/memo", "reason": "앱 메모"}], "notes": []})
         self.assertEqual(self.titles(p), {"옮기기: memo → dev/app/docs/memo": "ask"})
+
+    # ----- WSL -----
+
+    def wsl(self):
+        """가짜 배포판: 홈은 임시 폴더, 대화 속 리눅스 경로 /home/me 는 그 홈을 가리킨다."""
+        home = self.home.parent / "linux"
+        d = jari.Distro("Ubuntu", home, home / "workspace")
+        d.local = lambda p: home / p.removeprefix("/home/me").strip("/")
+        put(home / "WORKSPACE.md", "### `workspace/toys/` — 장난감\n\n| 프로젝트 | 내용 |\n|---|---|\n| `bell/` | 종 게임 | — |\n"
+                                   "### 홈에서 켤 때\n| `other/` | 상관없는 표 |\n")
+        self.app(d.root / "toys/bell")
+        self.app(d.root / "solo")
+        put(home / ".claude/projects/-home-me-workspace-solo/abc.jsonl",
+            json.dumps({"type": "user", "cwd": "/home/me/workspace/solo", "message": {"content": "리눅스 이야기"}}))
+        return d
+
+    def load_wsl(self, d):
+        ws = jari.Workspace(self.root, self.home).scan()
+        with mock.patch.object(jari, "find_distros", lambda wake=(): [d]):
+            return ws, jari.load_wsl(ws)
+
+    def test_wsl_paths(self):
+        for p in (r"\\wsl.localhost\Ubuntu\home\me\a", r"\\wsl$\Ubuntu\home\me\a", "//wsl.localhost/Ubuntu/home/me/a"):
+            self.assertEqual(jari.wsl_split(p), ("Ubuntu", "/home/me/a"))
+        self.assertEqual(jari.wsl_split("\\\\wsl.localhost\\Ubuntu\\"), ("Ubuntu", "/"))
+        for p in (r"C:\Users\me", r"\\server\share\x", "/home/me"):
+            self.assertIsNone(jari.wsl_split(p))
+        d = jari.Distro("Ubuntu")
+        self.assertEqual(str(d.local("/home/me/a")), r"\\wsl.localhost\Ubuntu\home\me\a")
+        self.assertEqual(str(d.local("/mnt/c/Users/me")), r"C:\Users\me")
+        self.assertEqual(jari.shown(d.local("/home/me/a")), "/home/me/a")
+
+    def test_wsl_home_and_system_are_refused_as_root(self):
+        base = "\\\\wsl.localhost\\Ubuntu\\"
+        for p in ("", "home", r"home\me", "root", r"etc\x", "usr"):
+            self.assertTrue(jari.unsafe_root(Path(base + p)), p)
+        self.assertEqual(jari.unsafe_root(Path(base + r"home\me\workspace")), "")
+
+    def test_wsl_folders_and_talks_are_shown_but_never_tidied(self):
+        d = self.wsl()
+        self.app(d.root / "solo-copy")
+        (d.root / "empty").mkdir()
+        self.app(self.root / "dev/app")
+        ws, [(_, area, talks)] = self.load_wsl(d)
+        self.assertEqual({u.rel: area.describe(u) for u in area.units},
+                         {"toys/bell": "종 게임", "solo": "", "solo-copy": "", "empty": ""})
+        self.assertTrue(all(u.readonly for u in area.units))
+        self.assertEqual([(s.title, s.cwd, s.distro) for s in talks], [("리눅스 이야기", d.root / "solo", "Ubuntu")])
+        self.assertEqual(jari.Planner(ws, talks).run().items, [])
+        self.assertEqual(jari.Planner(area, talks).run().items, [])
+        groups = jari.map_groups(area, talks)
+        self.assertEqual([g for g, _ in groups], ["WSL · Ubuntu"])
+        parent = {iid: up for up, iid, _, _ in jari_gui.tree_rows(area.root, groups)}
+        self.assertEqual(parent[str(d.root / "toys/bell")], str(d.root / "toys"))
+        self.assertEqual(parent[str(d.root / "toys")], "group:WSL · Ubuntu")
+        self.assertEqual(parent[str(d.root / "solo")], "group:WSL · Ubuntu")
+
+    def test_wsl_turned_off_is_listed_without_reading(self):
+        self.assertEqual([x[1:] for x in self.load_wsl(jari.Distro("Ubuntu"))[1]], [(None, [])])
+
+    def test_wsl_is_only_started_when_asked(self):
+        calls = []
+
+        def run(*a, timeout=60):
+            calls.append(a)
+            return "/home/me" if "--exec" in a else "Debian" if "--running" in a else ""
+        with mock.patch.object(jari, "wsl_names", lambda: ["Ubuntu", "Debian"]), mock.patch.object(jari, "wsl_run", run), \
+                mock.patch.object(jari, "load_config", dict):
+            self.assertEqual([(d.name, bool(d.home)) for d in jari.find_distros()], [("Ubuntu", False), ("Debian", True)])
+            self.assertFalse([a for a in calls if "Ubuntu" in a])
+            self.assertTrue(all(d.home for d in jari.find_distros({"Ubuntu"})))
+
+    def test_wsl_terminal_opens_inside_wsl(self):
+        path = Path(r"\\wsl.localhost\Ubuntu\home\me\a;b")
+        with mock.patch.object(jari, "find_tool", lambda n: "wt.exe" if n == "wt" else None):
+            cmd = jari_gui.terminal_command(path)
+            self.assertEqual(cmd[2:], ["-d", "Ubuntu", "--cd", r"/home/me/a\;b"])
+            cmd = jari_gui.terminal_command(Path("C:/x"), "abc-1", "Ubuntu")
+            self.assertEqual(cmd[2:4], ["-d", "Ubuntu"])
+            self.assertIn("claude --resume abc-1", cmd[-1])
+            self.assertNotIn(";", cmd[-1])
+            self.assertIn("pwsh" if jari.find_tool("pwsh") else "powershell.exe", jari_gui.terminal_command(Path("C:/x"))[3])
+        with self.assertRaises(ValueError):
+            jari_gui.terminal_command(path, "x; calc")
+
+    def test_choosing_one_root_keeps_the_other(self):
+        f = self.home / "config.json"
+        with mock.patch.object(jari, "config_file", lambda: f):
+            jari.save_wsl_root("Ubuntu", "/w")
+            jari.save_root("/r")
+            jari.save_wsl_root("Debian", "/d")
+            self.assertEqual(jari.load_config(), {"root": "/r", "wsl": {"Ubuntu": "/w", "Debian": "/d"}})
+
+    def test_changed_talk_is_read_again(self):
+        d = self.wsl()
+        self.load_wsl(d)
+        f = next((d.home / ".claude/projects").glob("*/*.jsonl"))
+        put(f, f.read_text(encoding="utf-8") + '\n{"type":"ai-title","aiTitle":"새 제목"}')
+        self.assertEqual(self.load_wsl(d)[1][0][2][0].title, "새 제목")
 
 
 if __name__ == "__main__":

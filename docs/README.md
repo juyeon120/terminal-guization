@@ -24,6 +24,9 @@ flowchart TD
         SE["load_sessions: Claude 대화 읽기"] --> PL
         PL --> RU["Runner: 옮기기와 기록"]
     end
+    WSL["load_wsl: WSL 읽기"] --> WS
+    WSL --> SE
+    WSL -.wsl.exe.-> LX[("WSL 배포판")]
     WS -.읽기.-> DISK[("작업 폴더")]
     SE -.읽기.-> CL[("~/.claude/projects")]
     RU -->|이동| DISK
@@ -47,6 +50,7 @@ flowchart TD
 | `Unit` | 작업 폴더 하나. 안의 파일 목록, 크기, 수정 시각, git 위치를 담는다. `node_modules`, `.venv` 처럼 다시 만들 수 있는 폴더는 읽지 않는다 |
 | `Workspace` | 작업 폴더 전체를 훑어 `Unit` 목록을 만든다. 사용자 폴더와 바탕화면에 있는 프로젝트도 찾는다 |
 | `Session` | Claude Code 대화 하나. id, 폴더, 제목, 내가 한 말, 마지막 시각 |
+| `Distro` | WSL 배포판 하나. 리눅스 경로를 Windows 에서 여는 경로로 바꾼다 |
 | `Planner` | 정리할 것(`items`)과 사람이 직접 봐야 할 것(`notices`)을 만든다. 파일은 건드리지 않는다 |
 | `Runner` | 계획을 실행하고 한 단계씩 기록한다 |
 | `App` | 창. 트리, 상세 정보, 정리 목록을 그린다 |
@@ -64,6 +68,17 @@ flowchart TD
 3. `search` 는 입력한 단어가 모두 든 폴더와 대화를 고른다. 폴더는 이름·설명이 맞는 것이, 대화는 제목이 맞는 것이 먼저 나온다.
 
 색인을 따로 저장하지 않고 열 때마다 새로 읽는다. 창은 폴더 안의 파일 목록을 처음 펼칠 때 읽는다.
+
+### WSL 읽기
+
+1. **배포판 찾기**: 레지스트리에서 이름을 읽는다. WSL 을 켜지 않는다. Docker Desktop 같은 도구용 배포판은 뺀다.
+2. **켜져 있는지 확인**: `wsl -l --running` 으로 본다. 꺼져 있으면 사용자가 버튼을 누를 때만 켠다.
+3. **폴더 읽기**: 구조는 `\\wsl.localhost` 로 훑고, 파일 목록은 WSL 안의 `find` 한 번으로 받는다. Windows 에서 파일을 하나씩 물어보면 열 배 넘게 걸린다. `find` 가 실패하면 하나씩 읽는다.
+4. **대화 읽기**: 여러 파일을 동시에 읽고, 새로 고칠 때는 크기나 시각이 바뀐 것만 다시 읽는다.
+
+창은 Windows 폴더를 먼저 그리고 WSL 은 읽는 대로 붙인다. WSL 폴더는 모두 보기 전용(`readonly`)이고 정리 계획에 넣지 않는다.
+
+대화의 `cwd` 가 `/mnt/c/...` 이면 `C:\...` 폴더에 붙인다. 이어 하기는 기록이 있는 쪽에서 연다.
 
 ### 정리 계획
 
@@ -112,7 +127,7 @@ sequenceDiagram
 | `<작업 폴더>\.jari\trash\<시각>\` | 치운 폴더와 파일 |
 | `<작업 폴더>\.jari\journal\<시각>.jsonl` | 되돌리기용 기록. 되돌리면 `.undone`, 보관함을 비우면 `.emptied` 로 바뀐다 |
 | `<작업 폴더>\.jari\plan.json` | `jari plan` 의 번호 목록 |
-| `%APPDATA%\jari\config.json` | 창에서 고른 작업 폴더. Windows 가 아니면 `~/.config/jari/config.json` |
+| `%APPDATA%\jari\config.json` | 창에서 고른 작업 폴더(`root`)와 배포판마다 고른 WSL 폴더(`wsl`). Windows 가 아니면 `~/.config/jari/config.json` |
 
 ## 보안 설계
 

@@ -25,6 +25,7 @@ GROUP_COLOR = {"dev": "#3b82f6", "system": "#8b5cf6", "chat": "#10b981", "동기
                "작업 폴더 밖": "#ef4444", "최상위 (자리 없음)": "#ef4444"}
 GROUP_LABEL = {"dev": "dev · 개발", "system": "system · PC 설정", "chat": "chat · 대화·조사", "downloads": "downloads · 받은 파일",
                "tmp": "tmp · 임시", "archive": "archive · 보관"}
+WSL_COLOR = "#e0662f"
 OPEN_FIRST = {"dev", "system", "chat", "작업 폴더 밖", "최상위 (자리 없음)"}
 SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">{}</svg>'
 FOLDER = SVG.format('<path fill="{0}" d="M1 4a1.5 1.5 0 0 1 1.5-1.5h3.6l1.6 1.8h5.8A1.5 1.5 0 0 1 15 5.800v6.200a1.500 1.500 0 0 1-1.500 1.500h-11A1.500 1.500 0 0 1 1 12z"/>')
@@ -40,20 +41,31 @@ RELOAD_AFTER = 60       # 이만큼(초) 지난 뒤 창으로 돌아오면 다�
 
 WINDOWS = Path(os.environ.get("SystemRoot", r"C:\Windows"))
 
-def terminal_command(path, claude=None):
-    """path 에서 터미널을 여는 명령. claude 는 None(터미널만), ""(새 대화), 또는 이어 할 대화 id."""
+def terminal_command(path, claude=None, distro=None):
+    """path 에서 터미널을 여는 명령. claude 는 None(터미널만), ""(새 대화), 또는 이어 할 대화 id.
+
+    WSL 안의 폴더이거나 distro 를 주면 그 WSL 의 셸로 연다.
+    """
+    if claude and not re.fullmatch(r"\w[\w-]*", claude):
+        raise ValueError(f"대화 id 가 이상합니다: {claude}")
+    run = f"claude --resume {claude}" if claude else "claude"
+    wt = jari.find_tool("wt")
+    if (inside := jari.wsl_split(path)) or distro:
+        # --cd 는 리눅스 경로와 C:\ 경로를 모두 받는다. wt 는 ; 를 탭 나누기로 읽으므로 명령에는 쓰지 않는다
+        name, folder = inside or (distro, str(path))
+        shell = [jari.wsl_exe(), "-d", name, "--cd", folder.replace(";", "\\;") if wt else folder]
+        if claude is not None:      # 로그인 셸이라야 ~/.local/bin 의 claude 를 찾는다. 끝나면 셸이 남는다
+            shell += ["--exec", "bash", "-lic", f"{run} || true && exec bash -li"]
+        return [wt, *shell] if wt else shell
     shell = [jari.find_tool("pwsh") or str(WINDOWS / "System32/WindowsPowerShell/v1.0/powershell.exe"), "-NoExit"]
     if claude is not None:
-        if claude and not re.fullmatch(r"\w[\w-]*", claude):
-            raise ValueError(f"대화 id 가 이상합니다: {claude}")
-        shell += ["-Command", f"claude --resume {claude}" if claude else "claude"]
-    wt = jari.find_tool("wt")
+        shell += ["-Command", run]
     return [wt, "-d", str(path).replace(";", "\\;"), *shell] if wt else shell
 
 
-def open_terminal(path, claude=None):
-    cmd = terminal_command(path, claude)
-    subprocess.Popen(cmd, cwd=path, creationflags=0 if cmd[0].lower().endswith("wt.exe") else subprocess.CREATE_NEW_CONSOLE)
+def open_terminal(path, claude=None, distro=None):
+    cmd = terminal_command(path, claude, distro)
+    subprocess.Popen(cmd, cwd=None if distro or jari.wsl_split(path) else path, creationflags=0 if cmd[0].lower().endswith("wt.exe") else subprocess.CREATE_NEW_CONSOLE)
 
 
 def open_explorer(path):
@@ -83,30 +95,32 @@ def open_file(path):
 # ---------- 트리에 넣을 것 ----------
 
 class Node:
-    def __init__(self, kind, path=None, unit=None, about="", used=0, session=None, said=None):
-        self.kind = kind            # group / unit / dir / file / session
+    def __init__(self, kind, path=None, unit=None, about="", used=0, session=None, said=None, distro=None):
+        self.kind = kind            # group / unit / dir / file / session / wsl(읽지 못한 배포판)
         self.path, self.unit, self.about, self.used = path, unit, about, used
-        self.session, self.said = session, said
+        self.session, self.said, self.distro = session, said, distro
 
 
-def tree_rows(root, groups):
+def tree_rows(root, groups, notes={}):
     """묶음마다 (부모 id, id, 이름, Node) 를 부모가 먼저 오게 만든다. 여러 겹 아래의 폴더는 중간 폴더도 넣는다."""
     out, seen = [], set()
     for g, rows in groups:
         gid = "group:" + g
-        out.append(("", gid, f"{GROUP_LABEL.get(g, g)}  ({len(rows)})", Node("group", root / g if g in jari.ROLES else None)))
+        out.append(("", gid, f"{GROUP_LABEL.get(g, g)}  ({len(rows)})", Node("group", root if g.startswith("WSL") else root / g if g in jari.ROLES else None)))
         for used, u, about in rows:
             if root not in u.path.parents:
                 out.append((gid, str(u.path), str(u.path), Node("unit", u.path, u, about, used)))
                 continue
             parts = u.path.relative_to(root).parts
+            if u.role == "wsl":         # 역할 폴더가 없으니 맨 위 폴더부터 보여준다
+                parts = (root.name, *parts)
             nested = len(parts) > 1
-            parent, at = gid, root / parts[0] if nested else root
+            parent, at = gid, root if u.role == "wsl" else root / parts[0] if nested else root
             for name in parts[1:-1] if nested else ():
                 at = at / name
                 if str(at) not in seen:
                     seen.add(str(at))
-                    out.append((parent, str(at), name, Node("dir", at, used=used)))
+                    out.append((parent, str(at), name, Node("dir", at, used=used, about=notes.get(at.relative_to(root).as_posix(), ""))))
                 parent = str(at)
             seen.add(str(u.path))
             out.append((parent, str(u.path), parts[-1], Node("unit", u.path, u, about, used)))
@@ -122,6 +136,23 @@ def folder_children(path):
 
 # ---------- 작업 폴더 고르기 ----------
 
+def pick_wsl_root(parent, distro):
+    """이 배포판에서 보여줄 작업 폴더를 고르게 하고 기억한다. 취소하면 None."""
+    while True:
+        chosen = filedialog.askdirectory(parent=parent, title=f"WSL · {distro.name} 작업 폴더 고르기", mustexist=True,
+                                         initialdir=str(distro.root if distro.root.is_dir() else distro.home))
+        if not chosen:
+            return None
+        root = Path(chosen)
+        inside = jari.wsl_split(root)
+        reason = jari.unsafe_root(root) if inside and inside[0] == distro.name else f"WSL · {distro.name} 안의 폴더를 골라 주세요."
+        if reason:
+            messagebox.showwarning("자리", reason, parent=parent)
+            continue
+        jari.save_wsl_root(distro.name, root)
+        return root
+
+
 def pick_root(parent, start):
     """폴더를 고르게 하고 기억한다. 취소하면 None."""
     while True:
@@ -132,7 +163,7 @@ def pick_root(parent, start):
         if reason := jari.unsafe_root(root):
             messagebox.showwarning("자리", reason, parent=parent)
             continue
-        if not any((root / r).is_dir() for r in jari.ROLES) and messagebox.askyesno(
+        if not jari.wsl_split(root) and not any((root / r).is_dir() for r in jari.ROLES) and messagebox.askyesno(
                 "자리", f"{root}\n\n이 안에 역할 폴더({', '.join(jari.ROLES)})를 만들까요?\n있던 파일은 그대로 둡니다. "
                 "만들지 않으면 폴더를 볼 수는 있지만 알맞은 자리로 옮겨 주지는 못합니다.", parent=parent):
             make_roles(root)
@@ -170,6 +201,7 @@ class App(tk.Tk):
         super().__init__()
         self.root_dir = root
         self.ws, self.sessions, self.groups, self.planner = None, [], [], None
+        self.wsl, self.wake, self.known = {}, set(), set()      # 배포판 이름 -> (Distro, Workspace, 대화, 묶음)
         self.nodes, self.checked, self.choices = {}, set(), {}
         self.kept, self.kept_choice, self.searching = set(), (), False
         self.loading = self.again = self.working = self.away = False
@@ -226,7 +258,7 @@ class App(tk.Tk):
     def _icons(self):
         def svg(text, size=17):
             return tk.PhotoImage(master=self, data=text, format=f"svg -scaletowidth {self.px(size)}")
-        self.folder = {g: svg(FOLDER.replace("{0}", c)) for g, c in {**GROUP_COLOR, "": "#9aa3af"}.items()}
+        self.folder = {g: svg(FOLDER.replace("{0}", c)) for g, c in {**GROUP_COLOR, "WSL": WSL_COLOR, "": "#9aa3af"}.items()}
         self.file_icon, self.chat_icon = svg(FILE), svg(CHAT)
         self.app_icon = svg(FOLDER.replace("{0}", ACCENT), 48)
         self.iconphoto(True, self.app_icon)
@@ -372,16 +404,39 @@ class App(tk.Tk):
             self.loading = False
             self.status["text"] = f"읽지 못했습니다: {error}"
             return
-        self.ws, self.sessions, self.groups = value
+        ws, talks, self.groups = value
+        self.ws, self.own_talks = ws, talks
+        self._merge_talks()
         self.draw()
-        ws, sessions = self.ws, self.sessions
-        self.job(lambda: jari.Planner(ws, sessions).run(), self._planned)
+        self.status["text"] = "나머지를 읽는 중…"
+        wake = set(self.wake)
 
-    def _planned(self, planner, error):
+        def wsl():
+            return [(d, area, t, jari.map_groups(area, t) if area else []) for d, area, t in jari.load_wsl(ws, wake)]
+        # WSL 은 읽는 데 몇 초 걸려서 Windows 쪽을 먼저 보여준 뒤에 읽는다
+        self.job(wsl, lambda value, error: self._wsl_loaded(value, error, wake))
+
+    def _merge_talks(self):
+        self.sessions = sorted([*self.own_talks, *(s for _, _, talks, _ in self.wsl.values() for s in talks)], key=lambda s: -s.ts)
+
+    def _wsl_loaded(self, value, error, wake):
+        if not error:
+            # 그사이 저절로 꺼진 WSL 은 마지막으로 읽은 모습을 그대로 둔다
+            self.wsl = {d.name: self.wsl[d.name] if not d.home and d.name in self.wsl else (d, area, talks, groups)
+                        for d, area, talks, groups in value}
+            self.wake -= wake
+            self._merge_talks()
+            self.draw()
+        ws, sessions = self.ws, self.sessions
+        self.job(lambda: jari.Planner(ws, sessions).run(), lambda planner, e: self._planned(planner, e, error))
+
+    def _planned(self, planner, error, wsl_error=None):
         self.loading = False
         self.planner = planner
+        areas = "".join(f"   ·   WSL {n} 폴더 {len(a.units)}개" for n, (_, a, _, _) in self.wsl.items() if a)
         self.status["text"] = (f"정리할 것을 검사하지 못했습니다: {error}" if error else
-                               f"{self.root_dir}   ·   폴더 {len(self.ws.units)}개   ·   대화 {len(self.sessions)}개")
+                               f"{self.root_dir}   ·   폴더 {len(self.ws.units)}개{areas}   ·   대화 {len(self.sessions)}개" +
+                               (f"   ·   WSL 을 읽지 못했습니다: {wsl_error}" if wsl_error else ""))
         self.draw_plan()
         if self.again:
             self.reload()
@@ -398,6 +453,7 @@ class App(tk.Tk):
         if root and root != self.root_dir:
             os.chdir(root)
             self.root_dir, self.nodes, self.choices, self.kept, self.kept_choice = root, {}, {}, set(), ()
+            self.wsl, self.known = {}, set()
             self.tree.delete(*self.tree.get_children())
             self.reload()
 
@@ -421,7 +477,7 @@ class App(tk.Tk):
         if not self.ws:
             return
         words = self.query.get().split()
-        tree, first = self.tree, not self.nodes
+        tree = self.tree
         opened = {i for i in self.nodes if tree.exists(i) and tree.item(i, "open")}
         was_search, self.searching = self.searching, bool(words)
         chosen, top = tree.selection(), tree.yview()[0]
@@ -435,13 +491,17 @@ class App(tk.Tk):
         matched, talks, groups = {}, [], self.groups
         if words:
             hits, talks = jari.search(self.ws, self.sessions, words)
+            for _, area, _, _ in self.wsl.values():
+                hits += jari.search(area, [], words)[0] if area else []
             matched = {u.path: names for u, names in hits}
-            groups = [(g, keep) for g, rows in groups if (keep := [r for r in rows if r[1].path in matched])]
-        for parent, iid, text, node in tree_rows(self.root_dir, groups):
+        areas = [(self.ws, groups), *((area, g) for _, area, _, g in self.wsl.values() if area)]
+        if words:
+            areas = [(ws, [(g, keep) for g, rows in groups if (keep := [r for r in rows if r[1].path in matched])]) for ws, groups in areas]
+        for parent, iid, text, node in [row for ws, groups in areas for row in tree_rows(ws.root, groups, ws.notes)]:
             g = self._group_of(parent or iid)
             tags = ("group",) if node.kind == "group" else ("dim",) if node.used and time.time() - node.used > 60 * 86400 else ()
-            self._insert(parent, iid, text, node, self.folder.get(g, self.folder[""]), tags,
-                         opened=bool(words) and node.kind != "unit" or first and iid[6:] in OPEN_FIRST)
+            fresh = node.kind == "group" and iid not in self.known and (iid[6:] in OPEN_FIRST or iid.startswith("group:WSL"))
+            self._insert(parent, iid, text, node, self._icon(g), tags, opened=bool(words) and node.kind != "unit" or fresh)
             if names := matched.get(node.path) if node.kind == "unit" else None:
                 for r in names[:20]:
                     self._insert(iid, str(node.path / r), r, Node("file", node.path / r), self.file_icon)
@@ -454,6 +514,12 @@ class App(tk.Tk):
                 about = "나: " + " ".join(said.split()) if said else ""
                 self._insert("group:talks", "talk:" + s.id, s.title, Node("session", s.cwd, about=about, used=s.ts, session=s, said=said),
                              self.chat_icon)
+        if not words:
+            self.known |= {i for i in self.nodes if i.startswith("group:")}
+            for d, area, _, _ in self.wsl.values():
+                if not d.home or not area and not d.root.is_dir():
+                    about = "작업 폴더를 찾지 못했습니다. 보여줄 폴더를 골라 주세요." if d.home else "꺼져 있어 읽지 않았습니다. 켜면 폴더와 대화가 여기에 나옵니다."
+                    self._insert("", "wsl:" + d.name, f"WSL · {d.name}", Node("wsl", about=about, distro=d), self._icon("WSL"), ("group",))
         if words and not self.nodes:
             tree.insert("", "end", text="찾지 못했습니다. 더 짧은 단어로 찾아 보세요.", tags=("dim",))
         if not words:
@@ -469,6 +535,9 @@ class App(tk.Tk):
             if was_search and not words:
                 tree.see(chosen[0])
         self._show_detail()
+
+    def _icon(self, group):
+        return self.folder.get("WSL" if group.startswith("WSL") else group, self.folder[""])
 
     def _group_of(self, iid):
         while self.tree.exists(iid) and (up := self.tree.parent(iid)):
@@ -489,7 +558,7 @@ class App(tk.Tk):
             return
         self.tree.delete("more:" + iid)
         kids, hidden = folder_children(self.nodes[iid].path)
-        icon = self.folder.get(self._group_of(iid), self.folder[""])
+        icon = self._icon(self._group_of(iid))
         for p in kids:
             try:
                 st = p.stat()
@@ -517,6 +586,9 @@ class App(tk.Tk):
 
     def actions(self, node):
         """고른 것에 할 수 있는 일. 첫 번째가 대표 동작."""
+        if node and node.kind == "wsl":
+            d = node.distro
+            return [("폴더 고르기", lambda: self._pick_wsl(d)) if d.home else ("WSL 켜고 읽기", lambda: self._wake(d.name))]
         if not node or not node.path or not node.path.exists():
             return []
         p = node.path
@@ -526,13 +598,33 @@ class App(tk.Tk):
             return [show, copy] if file_action(p) == "reveal" else [("파일 열기", lambda: open_file(p)), show, copy]
         explorer = ("탐색기", lambda: open_explorer(p))
         if node.kind == "session":
-            return [("이 대화 이어 하기", lambda: open_terminal(p, node.session.id)), explorer, ("터미널", lambda: open_terminal(p)), copy]
-        return [("터미널 열기  (Enter)", lambda: open_terminal(p)), ("Claude 새로 시작", lambda: open_terminal(p, "")), explorer, copy]
+            return [("이 대화 이어 하기", lambda: open_terminal(p, node.session.id, node.session.distro)), explorer,
+                    ("터미널", lambda: open_terminal(p, distro=node.session.distro)), copy]
+        area = next((d for d, a, _, _ in self.wsl.values() if a and a.root == p), None) if node.kind == "group" else None
+        return [("터미널 열기  (Enter)", lambda: open_terminal(p)), ("Claude 새로 시작", lambda: open_terminal(p, "")), explorer, copy,
+                *([("WSL 폴더 바꾸기", lambda: self._pick_wsl(area))] if area else [])]
+
+    def _wake(self, name):
+        self.wake.add(name)
+        self.reload()
+        self.status["text"] = f"WSL · {name} 을 켜는 중…"
+
+    def _pick_wsl(self, distro):
+        if self.loading or self.working:
+            self.status["text"] = "읽는 중입니다. 끝난 뒤 다시 눌러 주세요."
+            return
+        self.working = True
+        try:
+            root = pick_wsl_root(self, distro)
+        finally:
+            self.working = False
+        if root:
+            self.reload()
 
     def _copy(self, path):
         self.clipboard_clear()
-        self.clipboard_append(str(path))
-        self.status["text"] = f"복사했습니다: {path}"
+        self.clipboard_append(jari.shown(path))
+        self.status["text"] = f"복사했습니다: {jari.shown(path)}"
 
     def _show_detail(self):
         node = self.current()
@@ -546,16 +638,20 @@ class App(tk.Tk):
             self.d_about["text"] = "왼쪽에서 폴더를 고르면 설명, 지난 Claude 대화, 여는 버튼이 여기에 나옵니다.\n\n폴더를 두 번 누르면 펼쳐지고, 고른 폴더에서 Enter 를 누르면 터미널이 열립니다." if self.ws else ""
             self.d_meta["text"] = ""
             return
-        self.d_title["text"] = node.session.title if node.session else node.path.name
+        self.d_title["text"] = node.session.title if node.session else f"WSL · {node.distro.name}" if node.distro else node.path.name
         self.d_about["text"] = node.about.replace("`", "")[:600]
-        meta = [str(node.path)]
-        if not node.path.exists():
+        meta = [jari.shown(node.path)] if node.path else []
+        if node.session and node.session.distro:
+            meta.append(f"WSL · {node.session.distro} 에서 나눈 대화")
+        if node.path and not node.path.exists():
             meta.append("지금은 없는 폴더라 이어 할 수 없습니다.")
         if node.used:
             meta.append(f"마지막 사용 {jari.ago(node.used)}  ({time.strftime('%Y-%m-%d %H:%M', time.localtime(node.used))})")
         if node.unit:
             meta.append(f"파일 {len(node.unit.files):,}개  ·  {jari.human(node.unit.size)}")
-            if node.unit.readonly:
+            if node.unit.role == "wsl":
+                meta.append("WSL 안의 폴더: 터미널과 Claude 가 WSL 에서 열립니다. 정리는 WSL 의 jari 명령으로 합니다.")
+            elif node.unit.readonly:
                 meta.append("다른 PC와 동기화됨: 여기서 고치거나 지우면 그 PC에도 반영됩니다.")
         self.d_meta["text"] = "\n".join(meta)
         for n, (text, run) in enumerate(self.actions(node)):
@@ -575,9 +671,9 @@ class App(tk.Tk):
     def _resume(self, sid):
         if s := next((s for s in self.sessions if s.id == sid), None):
             if s.cwd.exists():
-                open_terminal(s.cwd, s.id)
+                open_terminal(s.cwd, s.id, s.distro)
             else:
-                messagebox.showinfo("자리", f"지금은 없는 폴더라 이어 할 수 없습니다.\n{s.cwd}", parent=self)
+                messagebox.showinfo("자리", f"지금은 없는 폴더라 이어 할 수 없습니다.\n{jari.shown(s.cwd)}", parent=self)
 
     def _run_first(self, iid, kinds):
         node = self.nodes.get(iid)
@@ -590,7 +686,7 @@ class App(tk.Tk):
         return self._run_first(self.tree.identify_row(e.y), ("file", "session"))
 
     def _enter(self, e):
-        return self._run_first(self.tree.focus(), ("file", "session", "unit", "dir", "group"))
+        return self._run_first(self.tree.focus(), ("file", "session", "unit", "dir", "group", "wsl"))
 
     def _context(self, e):
         iid = self.tree.identify_row(e.y)
