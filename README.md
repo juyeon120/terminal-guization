@@ -13,7 +13,7 @@ CLI 환경의 디렉토리와 파일을 트리로 보여주는 Windows 프로그
 
 ## 시작하기
 
-1. [Releases](https://github.com/juyeon120/terminal-guization/releases/latest) 에서 `Jari.exe` 를 받아 실행한다. Windows 10·11 (64비트)에서 쓰며, 따로 설치할 것은 없다.
+1. [Releases](https://github.com/juyeon120/cli-to-gui/releases/latest) 에서 `Jari.exe` 를 받아 실행한다. Windows 10·11 (64비트)에서 쓰며, 따로 설치할 것은 없다.
 2. 처음 켜면 작업 폴더를 새로 만들지(`사용자 폴더\workspace`), 쓰던 폴더를 고를지 묻는다. 나중에 **폴더 바꾸기** 버튼으로 바꿀 수 있다.
 
 서명하지 않은 프로그램이라 Windows 가 "알 수 없는 게시자" 경고를 띄울 수 있다. 받은 파일이 맞는지는 릴리스에 적힌 SHA256 과 `Get-FileHash Jari.exe` 결과를 비교해 확인한다. 직접 만들려면 `build.ps1` 을 실행한다.
