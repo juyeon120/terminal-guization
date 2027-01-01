@@ -1,4 +1,4 @@
-# terminal-guization
+# cli-to-gui
 
 CLI 환경의 디렉토리와 파일을 트리로 보여주는 Windows 프로그램. 디렉토리를 눈으로 보고 찾아서, 바로 그 자리에서 터미널을 띄우거나 Claude Code 를 실행한다. 프로그램 이름은 **자리**(`Jari.exe`)다.
 
